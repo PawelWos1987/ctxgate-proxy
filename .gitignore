@@ -1,0 +1,37 @@
+# --- Secrets (keep .env.example as the tracked template) ---
+.env
+.env.*
+!.env.example
+# --- Python build/runtime artifacts ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.python-version
+# --- Logs ---
+*.log
+logs/
+# --- Backups ---
+*.bak
+*.bak.*
+*.orig
+*.swp
+*~
+# --- Maven build artifacts (regenerated on build; do not track) ---
+dashboard_JAVA/target/
+# --- Local-only bulky workspaces (preserved evidence / junk; never commit) ---
+_archive/
+_to_remove/
+.worktrees/
+# --- One-off cleanup report (prior session artifact) ---
+CLEANUP_REPORT.md
+
+# Session worktrees (managed by Goose, not tracked)
+.session-worktrees/
+
+# Runtime PID files
+*.pid
+
+# IDE artifacts
+.project
+.settings/
