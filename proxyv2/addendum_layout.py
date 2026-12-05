@@ -23,6 +23,13 @@ ADDENDUM_MARKER = "[CONTEXT RESTORATION]"
 # for the vLLM prefix cache.
 LAST_USER_FRAME_PREFIX = "Last message from user in compacted window is: "
 
+# R8: suffix appended AFTER the raw user text in the framed last-user
+# message. Pure append — the prefix (LAST_USER_FRAME_PREFIX + raw text) is
+# byte-identical to the pre-R8 format, so the vLLM prefix-cache invariant
+# holds. The suffix tells the agent this message was already addressed
+# before the compaction and should NOT be treated as a new pending request.
+LAST_USER_FRAME_SUFFIX = "  [This message was already addressed before the compaction; do NOT treat it as a new pending request. See the state card above for the current position.]"
+
 
 def _content_has_marker(content: object) -> bool:
     """True if a message content (str OR list-of-parts) carries the marker."""

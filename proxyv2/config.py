@@ -511,6 +511,21 @@ STATE_CARD_MAX_TOKENS: int = int(os.environ.get("CTXGATE_STATE_CARD_MAX_TOKENS",
 # Hard ceiling: the state card may exceed STATE_CARD_MAX_TOKENS up to this
 # value without dropping active/forward information (overflow event logged).
 STATE_CARD_HARD_CEILING: int = int(os.environ.get("CTXGATE_STATE_CARD_HARD_CEILING", "8000"))
+
+# --- R1 (20261202_1): verified-at-cut-time environment gather ---
+# Comma-separated list of git repo roots to probe at cut time (e.g.
+# "/home/user/backend/repo1,/home/user/backend/repo2"). Empty (default) =>
+# the git section of the state card is omitted gracefully — the proxy stays
+# generic and the operator configures their own repos. DB-version and
+# container probes are OPTIONAL and OFF by default (most deployments do not
+# run the client's DB/docker on the proxy host).
+PROXYV2_GIT_REPOS: str = os.environ.get("PROXYV2_GIT_REPOS", "")
+PROXYV2_LIVE_DB: bool = os.environ.get("PROXYV2_LIVE_DB", "0") == "1"
+PROXYV2_LIVE_DBS: str = os.environ.get("PROXYV2_LIVE_DBS", "WinantsDB,FitboardDB")
+PROXYV2_LIVE_CONTAINERS: bool = os.environ.get("PROXYV2_LIVE_CONTAINERS", "0") == "1"
+# Per-probe timeout (seconds) for the live-state gather; the whole gather is
+# also bounded by this value so a cut is never blocked for long.
+PROXYV2_LIVE_STATE_TIMEOUT_S: float = float(os.environ.get("PROXYV2_LIVE_STATE_TIMEOUT_S", "5.0"))
 # Bounded exponential backoff for 402/503 responses on the summarization
 # call (previously 402 triggered an immediate re-attempt, the #1 retry
 # waste). Base delay doubles per attempt, capped; at most N retries.

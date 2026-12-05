@@ -187,6 +187,11 @@ class CurrentState:
     decisions: list[str] = field(default_factory=list)
     constraints: list[str] = field(default_factory=list)
     evidence_refs: list[str] = field(default_factory=list)
+    # R4: decisions that were replaced (superseded) by a newer decision.
+    # Each entry: {"old": str, "new": str, "at_version": int}. Capped at 15
+    # (oldest dropped first). Rendered as a SUPERSEDED section in the card so
+    # the agent does NOT re-apply an overturned decision.
+    superseded: list[dict] = field(default_factory=list)
     state_version: int = 0
     last_updated: str = ""
 
@@ -201,6 +206,7 @@ class CurrentState:
             "decisions": list(self.decisions),
             "constraints": list(self.constraints),
             "evidence_refs": list(self.evidence_refs),
+            "superseded": [dict(s) for s in self.superseded],
             "state_version": self.state_version,
             "last_updated": self.last_updated,
         }
@@ -226,6 +232,11 @@ class CurrentState:
             decisions=[_as_str(x) for x in (d.get("decisions") or [])],
             constraints=[_as_str(x) for x in (d.get("constraints") or [])],
             evidence_refs=[_as_str(x) for x in (d.get("evidence_refs") or [])],
+            superseded=[
+                {"old": _as_str(s.get("old")), "new": _as_str(s.get("new")), "at_version": int(s.get("at_version", 0) or 0)}
+                for s in (d.get("superseded") or [])
+                if isinstance(s, dict)
+            ],
             state_version=ver,
             last_updated=lu,
         )
@@ -245,6 +256,7 @@ class CurrentState:
             tuple(self.decisions),
             tuple(self.constraints),
             tuple(self.evidence_refs),
+            tuple((s.get("old", ""), s.get("new", ""), s.get("at_version", 0)) for s in self.superseded),
         )
 
 
@@ -385,6 +397,23 @@ def merge(prev: CurrentState, deltas: dict) -> CurrentState:
         removed_decisions.add(old)
         added_decisions.append(new)
 
+    # R4: record superseded decision pairs (old -> new) for the card.
+    # Cap at 15 (oldest dropped first). Only pairs where `old` was actually
+    # found in prev.decisions are recorded (orphan prevention, same as above).
+    superseded = list(prev.superseded)
+    for raw in (deltas.get("changed_decisions") or []):
+        if not isinstance(raw, dict):
+            continue
+        old = _as_str(raw.get("old"))
+        new = _as_str(raw.get("new"))
+        if not old or not new:
+            continue
+        if old not in prev.decisions:
+            continue
+        superseded.append({"old": old, "new": new, "at_version": prev.state_version + 1})
+    if len(superseded) > 15:
+        superseded = superseded[-15:]
+
     # Preserve original ordering of surviving items, then append any newly added
     # items that were not already in prev (deterministic: prev order first).
     ordered: list[WorkItem] = []
@@ -450,6 +479,7 @@ def merge(prev: CurrentState, deltas: dict) -> CurrentState:
         decisions=decisions,
         constraints=constraints,
         evidence_refs=evidence_refs,
+        superseded=superseded,
         state_version=prev.state_version,  # provisional; bumped below if changed
         last_updated=prev.last_updated,
     )

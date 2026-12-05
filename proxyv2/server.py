@@ -42,7 +42,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from proxyv2 import conversation_registry as _convreg
 from proxyv2 import message_classifier as mc
-from proxyv2.addendum_layout import find_addendum_index, find_addendum_insert_index, LAST_USER_FRAME_PREFIX
+from proxyv2.addendum_layout import find_addendum_index, find_addendum_insert_index, LAST_USER_FRAME_PREFIX, LAST_USER_FRAME_SUFFIX
 from proxyv2.async_writer import get_async_writer, get_l1_cache
 from proxyv2.bible import build_bible
 from proxyv2.cache import SummaryCache
@@ -76,6 +76,7 @@ from proxyv2.config import (
     MAX_PREMATURE_STOP_NUDGES,
     MAX_RESIDENT_SESSIONS,
     POST_CUT_FLOOR_FORMULA,
+    PROXYV2_GIT_REPOS,
     RAW_CAPTURE_CAP_BYTES,
     REQUEST_CAPTURE,
     SAFETY_MARGIN,
@@ -131,6 +132,7 @@ from proxyv2.db.session_state_repo import (
     update_cut_state_after_cut,
 )
 from proxyv2.enrich import build_state_card, prepare_for_vllm
+from proxyv2.live_state import gather_live_state
 from proxyv2.loop_breaker import LoopDetector, LoopState, _is_evaluable, compute_result_sig
 from proxyv2.message_structure import (
     ENV_MARKERS,
@@ -1130,6 +1132,16 @@ def is_vsc_key(session_key: str) -> bool:
     return session_key.startswith(VSC_PREFIX)
 
 
+def _is_goose_key(session_key: str) -> bool:
+    '''True iff the key is a Goose Desktop session key (YYYYMMDD_NN).
+
+    R2: used to de-gate the durable TODO list for Goose sessions (previously
+    VSC_-only). The pattern is strict: 8 digits, underscore, 1+ digits.
+    '''
+    import re as _re
+    return bool(_re.fullmatch(r"\d{8}_\d+", session_key))
+
+
 def _capture_last_user(
     removed: list[dict],
     kept: list[dict],
@@ -1192,10 +1204,19 @@ def _reinject_last_user(final_messages: list[dict], last_user: str | None) -> li
     if not last_user:
         return final_messages
     # Idempotent frame: never double-prefix an already-framed value.
-    frame = (
+    # R8: the suffix is a PURE APPEND after the raw user text — the prefix
+    # (LAST_USER_FRAME_PREFIX + raw text) is byte-identical to the pre-R8
+    # format, so the vLLM prefix-cache invariant holds. The suffix is only
+    # added if not already present (idempotent across no-cut replays).
+    _framed = (
         last_user
         if last_user.startswith(LAST_USER_FRAME_PREFIX)
         else LAST_USER_FRAME_PREFIX + last_user
+    )
+    frame = (
+        _framed
+        if _framed.endswith(LAST_USER_FRAME_SUFFIX)
+        else _framed + LAST_USER_FRAME_SUFFIX
     )
     # Case 1: framed last_user already present anywhere -> no-op.
     for m in final_messages:
@@ -6078,7 +6099,7 @@ async def chat_completions(request: Request):
                 # The state dict is the same one _update_session_state() later
                 # serializes to JSONB via AsyncStateWriter, so no migration is
                 # needed and the list is durably committed in the same flush.
-                if TODO_PERSIST_ENABLED and session_key.startswith(VSC_PREFIX):
+                if TODO_PERSIST_ENABLED and (is_vsc_key(session_key) or _is_goose_key(session_key)):
                     try:
                         _todos = extract_todo_list(messages)
                         if _todos:
@@ -6613,6 +6634,16 @@ async def chat_completions(request: Request):
                     # Trade-off: one-time latency increase per cut, but agent gets 100%
                     # session-aware context immediately without any interruption.
                     if _needs_enhancement and cut_result.new_dropped_messages:
+                        # R5b: capture the pre-merge state (the state loaded at
+                        # cut start, BEFORE the V2 delta merge) so the state card
+                        # can show what changed since the last compaction.
+                        # Read-only: the card renderer never mutates it.
+                        _v2_prev_state = None
+                        try:
+                            from proxyv2.db.persist import load_current_state as _lcs
+                            _v2_prev_state = await _lcs(session_key)
+                        except Exception:
+                            pass
                         # Invalidate cache for this session (new cut = new epoch)
                         _summary_cache.invalidate(session_key)
 
@@ -6962,11 +6993,24 @@ async def chat_completions(request: Request):
                         else "stale"
                     )
                     if _v2_state is not None:
+                        # R1: gather verified-at-cut-time environment state
+                        # (CUT-ONLY: never on the no-cut/restore hot path).
+                        _live_env = None
+                        _git_repos = [r.strip() for r in PROXYV2_GIT_REPOS.split(",") if r.strip()]
+                        if _git_repos:
+                            try:
+                                _live_env = await gather_live_state(session_key, _git_repos)
+                            except Exception as _ls_e:
+                                logger.debug("gather_live_state failed (non-fatal): %s", _ls_e)
                         _v2_state_card = build_state_card(
                             _v2_state,
                             budget_tokens=STATE_CARD_MAX_TOKENS,
                             model=GIGATOKEN_MODEL,
                             session_key=session_key,
+                            total_cuts=int((_session_state.get(session_key) or {}).get("total_cuts", 0)),
+                            live_env=_live_env,
+                            prev_state=_v2_prev_state,
+                            todos=restore_todo_list(_session_state.get(session_key) or {}),
                         )
                         if _v2_state_card:
                             # State card is the addendum: insert at the
