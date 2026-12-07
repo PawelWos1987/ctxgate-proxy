@@ -624,8 +624,9 @@ LM_MAX_CONNECTIONS: int = int(os.environ.get("CTXGATE_LM_MAX_CONNECTIONS", "20")
 LM_MAX_KEEPALIVE: int = int(os.environ.get("CTXGATE_LM_MAX_KEEPALIVE", "10"))
 # Vibe CLI transport (always active; the REST path is kept as dead code for reference)
 # VIBE_BIN and VIBE_TIMEOUT control the vibe subprocess.
-VIBE_BIN: str = os.environ.get("CTXGATE_VIBE_BIN", "vibe")
+VIBE_BIN: str = os.environ.get("CTXGATE_VIBE_BIN", "/home/pawelw/.local/bin/vibe")
 VIBE_TIMEOUT: int = int(os.environ.get("CTXGATE_VIBE_TIMEOUT", "120"))
+VIBE_MAX_RETRIES: int = int(os.environ.get("CTXGATE_VIBE_MAX_RETRIES", "3"))
 # Minimum size of the PostgreSQL connection pool.
 DB_POOL_MIN: int = int(os.environ.get("CTXGATE_DB_POOL_MIN", "2"))
 # Maximum size of the PostgreSQL connection pool.
@@ -636,6 +637,19 @@ DB_POOL_MAX: int = int(os.environ.get("CTXGATE_DB_POOL_MAX", "10"))
 CUT_TOLERANCE_RATIO: float = float(os.environ.get("CTXGATE_CUT_TOLERANCE_RATIO", "0.05"))
 # Fraction of budget reserved for tool outputs (tool_guard.py).
 TOOL_OUTPUT_RATIO: float = float(os.environ.get("CTXGATE_TOOL_OUTPUT_RATIO", "0.02"))
+# --- Stage-1 tool-call pruning (cut.py / server.py) ---
+# Number of NEWEST tool-call groups (an assistant-with-tool_calls + its
+# contiguous role=tool responses) to KEEP. All OLDER tool-call groups are
+# pruned in stage 1 of the cut phase (before the middle cut). Pure-assistant
+# conclusions, system, and user messages are always kept. Set to 0 to disable
+# pruning by count (the master switch below is the primary on/off).
+TOOL_CALL_KEEP_NEWEST: int = int(os.environ.get("CTXGATE_TOOL_CALL_KEEP_NEWEST", "9"))
+# Master switch for the stage-1 tool-call pruner. When false, the pruner is
+# skipped entirely and the cut phase behaves exactly as before (pure middle
+# cut). Default true.
+TOOL_CALL_PRUNE_ENABLED: bool = os.environ.get(
+    "CTXGATE_TOOL_CALL_PRUNE_ENABLED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
 # Recommended maximum message count before validation warns (validate.py).
 MAX_RECOMMENDED_MESSAGES: int = int(os.environ.get("CTXGATE_MAX_RECOMMENDED_MESSAGES", "500"))
 # Token tolerance around watermark boundaries (watermark.py).

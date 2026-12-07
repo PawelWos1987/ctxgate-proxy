@@ -23,11 +23,12 @@ ctxgate-proxy takes a different view: instead of making the window bigger, *use 
 
 The design borrows an idea straight from operating systems: **virtual memory paging**. An OS gives a process the illusion of far more RAM than it physically has, by paging data in and out of main memory to disk. ctxgate-proxy does the same for context: it gives your agent the illusion of an unbounded conversation, by paging history in and out of your model's fixed context window.
 
-The mechanism has three parts:
+The mechanism has four parts:
 
-1. **Rolling window.** Every incoming `/v1/chat/completions` request is token-counted (exact counts via gigatoken). If the total exceeds the model's budget, a precise cut trims the oldest messages down to a safe floor — the window always fits the real hardware.
-2. **External-LLM summarization.** The dropped history is not thrown away. A separate summarizer LLM (Mistral API by default — or any OpenAI-compatible model you connect) compresses it into a compact **state card**: a dense digest of what happened, what was decided, what is pending.
-3. **State-card re-injection.** The state card rides along at the front of the next request, so the model keeps full conversational continuity — at a tiny fraction of the token cost of the raw history.
+1. **Stage-1 tool-call prune.** Before any middle cut, the proxy surgically removes the *oldest* tool-call groups (an assistant message carrying `tool_calls` plus its `role=tool` responses) while keeping the **N newest** (default 9) and *all* pure-assistant conclusions, user messages, and system prompts. Tool responses are the #1 token consumer (≈56% of a typical agent conversation), so this single step removes most of the bloat — often enough that no middle cut is needed at all. The pruning is **stateless and complementary**: it only *removes* whole groups (never edits content), so the stable leading prefix is preserved for KV-cache reuse.
+2. **Rolling window (middle cut).** If the pruned list still exceeds the model's budget, a precise middle cut trims the oldest remaining messages down to a safe floor — the window always fits the real hardware. Because the tool-call bloat is already gone, the middle cut removes far fewer messages (and fewer user messages) than it would have without the prune.
+3. **External-LLM summarization.** The dropped history — both the pruned tool calls and any middle-cut removals — is not thrown away. A separate summarizer LLM (Mistral API by default — or any OpenAI-compatible model you connect) compresses it into a compact **state card**: a dense digest of what happened, what was decided, what is pending.
+4. **State-card re-injection.** The state card rides along at the front of the next request, so the model keeps full conversational continuity — at a tiny fraction of the token cost of the raw history.
 
 The main model (e.g. Qwen3.8-27B via vLLM) never sees more than its true context window. The *conversation*, on the other hand, is effectively unbounded.
 
@@ -35,12 +36,15 @@ The main model (e.g. Qwen3.8-27B via vLLM) never sees more than its true context
 your agent                     ctxgate-proxy                       your local LLM
 (Goose, Copilot Chat,      ┌──────────────────────────┐          (vLLM, e.g.
  any OpenAI client)        │  1. count tokens         │            Qwen3.8-27B)
-      │                   │  2. cut rolling window   │
-      │  POST              │  3. summarize dropped →  │
-      │  /v1/chat/         │     state card (ext. LLM) │
-      │  completions       │  4. re-inject state card │
-      └───────────────────▶│  5. forward (≤ window)   │
-                           └────────────┬─────────────┘
+      │                   │  2. stage-1: prune old   │
+      │  POST              │     tool-call groups     │
+      │  /v1/chat/         │  3. stage-2: middle cut  │
+      │  completions       │     (if still over)      │
+      │                   │  4. summarize dropped →  │
+      │                   │     state card (ext. LLM) │
+      │                   │  5. re-inject state card │
+      │                   │  6. forward (≤ window)   │
+      └───────────────────▶└────────────┬─────────────┘
                                         │  OpenAI-compatible
                                         ▼
                                  http://localhost:8000/v1
@@ -209,6 +213,8 @@ All configuration lives in environment variables, or in a `.env` file next to `p
 | `CTXGATE_LM_URL` | `https://api.mistral.ai/v1` | Summarizer endpoint — any OpenAI-compatible LLM works |
 | `CTXGATE_LM_MODEL` | `mistral-small-latest` | Summarizer model |
 | `CTXGATE_LM_API_KEY` | — | Your summarizer API key |
+| `CTXGATE_TOOL_CALL_KEEP_NEWEST` | `9` | Stage-1 prune: how many newest tool-call groups to keep (older groups are removed) |
+| `CTXGATE_TOOL_CALL_PRUNE_ENABLED` | `true` | Master switch for the stage-1 tool-call pruner (set `false` to disable) |
 
 The rest of `.env.example` covers tunables (summarization budgets, rate limits, circuit breakers, session TTL). Sensible defaults are built in — you do not need to touch them to get started.
 
@@ -238,7 +244,7 @@ proxyv2/
 └── worker/                  # Async background worker (summarization off the request path)
 ```
 
-Per-request pipeline: parse → token-count → cut → validate/repair → enrich with the state card → forward to vLLM → validate the response → stream back via SSE. Session state persists in PostgreSQL (schema `proxyv2`, 9 tables).
+Per-request pipeline: parse → token-count → **stage-1 tool-call prune** → stage-2 middle cut (if needed) → validate/repair → enrich with the state card → forward to vLLM → validate the response → stream back via SSE. Session state persists in PostgreSQL (schema `proxyv2`, 9 tables).
 
 ## Privacy & Self-Hosting
 

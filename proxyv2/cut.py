@@ -44,7 +44,7 @@ from proxyv2.tok.exact import exact_count_messages
 from proxyv2.validate import validate_openai_conformance
 
 # The ONLY allowed cut tool.
-from proxyv2.vendor.agent_message_trim import trim_messages
+from proxyv2.vendor.agent_message_trim import trim_messages, _group_boundaries
 
 # The cut-history buffer.
 from proxyv2.vendor.chunkedbuffer import Buffer, make_cut_entry
@@ -322,6 +322,94 @@ def _check_prefix_intact(original: list[dict], kept: list[dict]) -> bool | None:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Stage 1 - value-aware tool-call pruner (runs before the middle cut)
+# ---------------------------------------------------------------------------
+def tool_call_prune(
+    messages: list[dict],
+    n_newest: int = 9,
+    protected: set[int] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Stage-1 value-aware tool-call pruner.
+
+    Keeps:
+      * all system messages,
+      * all user messages,
+      * all pure-assistant messages (assistant with NO tool_calls = conclusions),
+      * the *n_newest* NEWEST tool-call groups (atomic: assistant-with-tool_calls
+        + its contiguous role=tool responses).
+
+    Removes:
+      * all OLDER tool-call groups (the assistant-with-tool_calls message AND
+        every one of its role=tool responses, as an atomic unit).
+
+    A tool-call group is identified by ``_group_boundaries``: a group is a
+    single message when start == end (system / user / pure-assistant) and a
+    multi-message span when start < end (an assistant-with-tool_calls plus its
+    tool responses). Because pure-assistant / user / system messages are
+    single-message groups, they are structurally never selected for pruning -
+    this guarantees every conclusion, user turn, and system prompt survives.
+
+    The function is a PURE function of its input (same input -> same output),
+    matching the stateless proxy contract: Goose resends the full history every
+    request, so there is no cross-request memory of what was pruned before.
+    Pruning an already-pruned list (which has <= n_newest groups) is a no-op.
+
+    Parameters
+    ----------
+    messages : list[dict]
+        The OpenAI-format message list (the incoming full history).
+    n_newest : int
+        Number of NEWEST tool-call groups to keep. Older groups are removed.
+        Default 9 (per the design). 0 or negative disables pruning.
+    protected : set[int] | None
+        Indices that must NEVER be removed (from ``_protected_indices``). Any
+        tool-call group containing a protected index is skipped (kept), so the
+        protected contract is never violated.
+
+    Returns
+    -------
+    tuple[list[dict], list[dict]]
+        (kept, removed). ``kept`` is the pruned message list (new list; input
+        not mutated). ``removed`` is the list of pruned messages (the older
+        tool-call groups, in original order) - these are handed to the
+        hybrid Mistral summarizer via ``precise_cut(pre_pruned=...)``.
+        When there is nothing to prune, ``removed`` is empty and ``kept`` is a
+        copy of the input.
+    """
+    if n_newest is None or n_newest <= 0:
+        return list(messages), []
+
+    groups = _group_boundaries(messages)
+
+    # Tool-call groups are the multi-message spans (start < end). Single
+    # messages (system / user / pure-assistant) have start == end and are
+    # therefore never pruned.
+    tc_groups = [(gs, ge) for (gs, ge) in groups if gs < ge]
+
+    if len(tc_groups) <= n_newest:
+        # Nothing to prune: at most n_newest tool-call groups present.
+        return list(messages), []
+
+    # Keep the NEWEST n_newest groups; remove the older ones (oldest first).
+    groups_to_remove = tc_groups[:-n_newest]
+
+    remove_set: set[int] = set()
+    for (gs, ge) in groups_to_remove:
+        # Never remove a group that contains a protected index.
+        if protected and any(idx in protected for idx in range(gs, ge + 1)):
+            continue
+        for idx in range(gs, ge + 1):
+            remove_set.add(idx)
+
+    if not remove_set:
+        return list(messages), []
+
+    kept = [m for i, m in enumerate(messages) if i not in remove_set]
+    removed = [m for i, m in enumerate(messages) if i in remove_set]
+    return kept, removed
+
+
 def precise_cut(
     bible: Bible,
     threshold: int | None = None,
@@ -331,6 +419,8 @@ def precise_cut(
     summary_offset: int = 0,
     addendum_tokens: int = 0,
     gate_tokens: int | None = None,
+    pre_pruned: list[dict] | None = None,
+    pre_prune_total: int | None = None,
 ) -> CutResult:
     """Perform the Phase-1 precise surgical cut decision.
 
@@ -363,6 +453,21 @@ def precise_cut(
         computing from bible.total_tokens. This ensures the cut gate reflects
         the ACTUAL input that will be sent to vLLM. Default None (legacy
         behavior: effective_tokens = total - summary_offset).
+    pre_pruned : list[dict], optional
+        The messages removed by the STAGE-1 tool-call pruner (which runs before
+        this cut, in server.py). These are NOT part of bible.messages (already
+        removed), so they are merged into the dropped set here for two purposes:
+        (1) the watermark filter (so they are summarized once, not re-summarized
+        on the next request when Goose resends the full history), and (2) the
+        tail record (so their ids are recorded as dropped). Default None (no
+        stage-1 pruning; legacy behavior unchanged).
+    pre_prune_total : int, optional
+        The total token count of the message list BEFORE the stage-1 pruner
+        ran (i.e. the original bible.total_tokens). When provided, it is used
+        as the baseline for removed_tokens so that the pruner removals are
+        counted even when this cut is a no-op (cut=False, e.g. the pruner
+        alone brought the list under the floor). Default None (baseline is
+        bible.total_tokens, the legacy behavior).
 
     Returns
     -------
@@ -515,16 +620,24 @@ def precise_cut(
     # >= protected_min, so the trimmer can always reach it.
     _protected_min = _protected_min_tokens(msgs, _counter)
     if gate_tokens is not None and gate_tokens > threshold and gate_tokens > total:
-        _snapshot_portion = gate_tokens - total
+        # F8 fix: the gate is measured on the pre-prune canonical window,
+        # but STAGE 1 has already removed tool-call messages from `total`.
+        # The true snapshot is the pre-prune canonical window minus the
+        # pre-prune bible total — NOT gate_tokens - post_prune_total (which
+        # would count pruned tool calls as snapshot).
+        _pruned_portion = 0
+        if pre_prune_total is not None:
+            _pruned_portion = max(0, pre_prune_total - total)
+        _snapshot_portion = max(0, gate_tokens - total - _pruned_portion)
         _raw_adjusted = min(post_cut_floor, threshold - _snapshot_portion)
         _adjusted_target = max(_protected_min, _raw_adjusted)
         if _adjusted_target < target:
             logger.info(
                 "[%s] PHASE 1: gate_override | gate_tokens=%d > threshold=%d "
                 "(bible_effective=%d would be below; forcing cut on canonical window) "
-                "| snapshot_portion=%d | target adjusted %d -> %d | protected_min=%d",
+                "| snapshot_portion=%d (pruned=%d) | target adjusted %d -> %d | protected_min=%d",
                 bible.session_key, gate_tokens, threshold,
-                total - summary_offset, _snapshot_portion,
+                total - summary_offset, _snapshot_portion, _pruned_portion,
                 target, _adjusted_target, _protected_min,
             )
             target = _adjusted_target
@@ -600,6 +713,15 @@ def precise_cut(
     #     Set arithmetic over message identity is the single source of truth.
     _kept_id_set = {id(m) for m in kept}
     dropped = [m for m in msgs if id(m) not in _kept_id_set]
+
+    # Merge STAGE-1 pruner removals. These were removed from bible.messages
+    # BEFORE this cut (in server.py), so they are not in msgs and not in the
+    # set-difference above. Adding them here ensures they are (a) watermark-
+    # filtered (summarized once, not re-summarized on the next request when
+    # Goose resends the full history) and (b) recorded in the tail record
+    # dropped_ids. No-op when pre_pruned is None/empty (legacy behavior).
+    if pre_pruned:
+        dropped = list(dropped) + list(pre_pruned)
 
     dropped_ids: list[str] = []
     if dropped:
@@ -703,7 +825,11 @@ def precise_cut(
     validation = validate_openai_conformance(kept)
 
     new_total = exact_count_messages(kept, model)
-    removed_tokens = total - new_total
+    # Baseline for removed_tokens: use the pre-prune total when the stage-1
+    # pruner ran, so the pruner removals are counted even if this cut is a
+    # no-op (cut=False). Otherwise fall back to the (post-prune) bible total.
+    _baseline = pre_prune_total if pre_prune_total is not None else total
+    removed_tokens = _baseline - new_total
 
     # 6) Record the cut in the chunkedbuffer cut-history.
     _record_cut(bible, kept, dropped, new_total, removed_tokens, dropped_ids=dropped_ids)

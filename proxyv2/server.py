@@ -44,7 +44,7 @@ from proxyv2 import conversation_registry as _convreg
 from proxyv2 import message_classifier as mc
 from proxyv2.addendum_layout import find_addendum_index, find_addendum_insert_index, LAST_USER_FRAME_PREFIX, LAST_USER_FRAME_SUFFIX
 from proxyv2.async_writer import get_async_writer, get_l1_cache
-from proxyv2.bible import build_bible
+from proxyv2.bible import build_bible, _per_message_token_count
 from proxyv2.cache import SummaryCache
 from proxyv2.config import (
     BOOST_MAX_CAP,
@@ -88,6 +88,8 @@ from proxyv2.config import (
     SUBAGENT_ISOLATION_ENABLED,
     SUBAGENT_MAX_CHILDREN,
     TODO_PERSIST_ENABLED,
+    TOOL_CALL_KEEP_NEWEST,
+    TOOL_CALL_PRUNE_ENABLED,
     TRUNCATION_DETECT_RATIO,
     VLLM_MAX_RETRIES,
     VLLM_MODEL,
@@ -108,6 +110,7 @@ from proxyv2.cut import (
     begin_request_scope,
     end_request_scope,
     precise_cut,
+    tool_call_prune,
 )
 from proxyv2.db import apply_migrations, close_pool, init_pool
 
@@ -6554,6 +6557,13 @@ async def chat_completions(request: Request):
                     and gate <= bible.threshold
                     and (gate + tools_tokens + addendum_tokens + MAX_OUTPUT + SAFETY_MARGIN) >= MAX_CONTEXT
                 )
+                # Initialize stage-1 pruner state BEFORE the if/elif so it is
+                # defined in ALL code paths (client_compact, cut, no-cut). The
+                # final_messages block below references _pruned_removed; without
+                # this init, the client_compact path would hit a NameError.
+                _pruned_removed: list[dict] = []
+                _original_total = bible.total_tokens
+
                 # F7: If the client is managing its OWN compaction (auto-compact
                 # prompt as the last user message), DEFER to the client: force
                 # the no-cut path (skip PHASE 1 cut + PHASE 1.2 summarization +
@@ -6569,16 +6579,81 @@ async def chat_completions(request: Request):
                         session_key,
                     )
                 elif gate > bible.threshold or _overflow_risk:
+                    # ---- STAGE 1: value-aware tool-call pruner (NEW) ----
+                    # Runs BEFORE the middle cut (precise_cut). Keeps the N
+                    # newest tool-call groups + all pure-assistant conclusions +
+                    # all system/user messages; removes all OLDER tool-call
+                    # groups. Complementary to the middle cut: if the pruning
+                    # alone brings the list under the post-cut floor,
+                    # precise_cut becomes a no-op (cut=False) and the middle cut
+                    # is skipped entirely (fewer prefix busts). Stateless: a
+                    # pure function of the incoming full history (Goose resends
+                    # it every request).
+                    if TOOL_CALL_PRUNE_ENABLED:
+                        _protected = _protected_indices(bible.messages)
+                        bible.messages, _pruned_removed = tool_call_prune(
+                            bible.messages,
+                            n_newest=TOOL_CALL_KEEP_NEWEST,
+                            protected=_protected,
+                        )
+                        if _pruned_removed:
+                            # Recompute ALL bible fields after pruning.
+                            # (per_message_tokens is recomputed too - a gap the
+                            # existing guard pattern misses.)
+                            bible.total_tokens = await async_exact_count_messages(bible.messages, GIGATOKEN_MODEL)
+                            bible.rolling_hash = RollingHash.from_messages(bible.messages)
+                            bible.tail_hash = bible.rolling_hash.fingerprint()
+                            bible.per_message_tokens = [_per_message_token_count(m, GIGATOKEN_MODEL) for m in bible.messages]
+                            _removed_tokens = _original_total - bible.total_tokens
+                            _n_removed_groups = sum(1 for m in _pruned_removed if m.get("role") == "assistant" and m.get("tool_calls"))
+                            _n_kept_groups = sum(1 for m in bible.messages if m.get("role") == "assistant" and m.get("tool_calls"))
+                            _under_floor = bible.total_tokens <= CONFIG.post_cut_floor
+                            logger.info(
+                                "[%s] PHASE 1 STAGE 1: tool-call prune | removed_msgs=%d (groups=%d) | kept_msgs=%d (groups=%d) | tokens %d -> %d (removed=%d) | floor=%d | under_floor=%s | n_newest=%d",
+                                session_key,
+                                len(_pruned_removed), _n_removed_groups,
+                                len(bible.messages), _n_kept_groups,
+                                _original_total, bible.total_tokens, _removed_tokens,
+                                CONFIG.post_cut_floor, _under_floor,
+                                TOOL_CALL_KEEP_NEWEST,
+                            )
+                            # DEBUG: per-group token breakdown for kept tool-call groups
+                            for _gi, _gm in enumerate(bible.messages):
+                                if _gm.get("role") == "assistant" and _gm.get("tool_calls"):
+                                    logger.debug(
+                                        "[%s] STAGE 1 KEPT group@%d: asst_tokens=%d tool_calls=%d",
+                                        session_key, _gi, bible.per_message_tokens[_gi], len(_gm.get("tool_calls", [])),
+                                    )
+
+                    # ---- STAGE 2: precise cut (EXISTING, unchanged) ----
                     cut_result = precise_cut(
                         bible,
                         threshold=bible.threshold,
                         summary_offset=summary_offset,
                         addendum_tokens=addendum_tokens,
                         gate_tokens=gate,
+                        pre_pruned=_pruned_removed,
+                        pre_prune_total=_original_total,
+                    )
+                    # Log the precise_cut decision (stage 2 outcome)
+                    logger.info(
+                        "[%s] PHASE 1 STAGE 2: precise_cut | cut=%s | num_removed=%d | tokens=%d | new_dropped=%d | target=%s",
+                        session_key,
+                        cut_result.cut, cut_result.num_removed, cut_result.tokens,
+                        len(cut_result.new_dropped_messages),
+                        cut_result.details.get("target", "n/a"),
                     )
                     # carry the (now-updated) cut-history buffer forward for this session
                     _session_buffers[session_key] = bible.cut_history
-                    _needs_enhancement = bool(cut_result and cut_result.cut)
+                    # Enhancement is needed if the cut removed messages OR the
+                    # stage-1 pruner removed messages (so the hybrid Mistral
+                    # summarization fires even when precise_cut is a no-op).
+                    _needs_enhancement = bool(cut_result and (cut_result.cut or _pruned_removed))
+                    # new_summary_offset baseline is the PRE-PRUNE total, so the
+                    # pruner removals are counted even when precise_cut no-ops.
+                    # Computed unconditionally (used by the Mistral block below
+                    # whenever _needs_enhancement is True).
+                    new_summary_offset = _original_total - cut_result.tokens
 
                     # PHASE 1 log (moved here so it appears BEFORE summarization)
                     if cut_result.cut:
@@ -6595,7 +6670,10 @@ async def chat_completions(request: Request):
 
                         # Compute cut-state variables (DB writes deferred until after
                         # summarization confirms a valid CurrentState / state card).
-                        new_summary_offset = bible.total_tokens - cut_result.tokens
+                        # new_summary_offset is computed above (unconditionally) from
+                        # the PRE-PRUNE total, so the pruner removals are counted even
+                        # when this cut is a no-op. Here we only sync the request-local
+                        # offset so Phase-2 uses the post-cut value.
                         summary_offset = new_summary_offset  # sync request-local offset so Phase-2 uses post-cut value
                         cut_offset = len(messages) - len(cut_result.messages)
                         addendum_tokens = 0
@@ -6620,8 +6698,11 @@ async def chat_completions(request: Request):
                         import time as _time
                         _t0 = _time.time()
                         logger.info(
-                            "[%s] PHASE 1.2: summarization started | new_dropped_msgs=%d",
-                            session_key, len(cut_result.new_dropped_messages),
+                            "[%s] PHASE 1.2: summarization started | new_dropped_msgs=%d (from_pruner=%d from_cut=%d)",
+                            session_key,
+                            len(cut_result.new_dropped_messages),
+                            len(_pruned_removed),
+                            cut_result.num_removed,
                         )
                     elif _needs_enhancement:
                         logger.info(
@@ -6785,8 +6866,22 @@ async def chat_completions(request: Request):
                 else:
                     if cut_result and cut_result.cut:
                         final_messages = cut_result.messages  # fresh cut already trimmed
+                    elif _pruned_removed:
+                        # STAGE-1 pruner removed tool-call groups but precise_cut
+                        # was a no-op (the pruning alone brought the list under the
+                        # floor). Use the PRUNED list (cut_result.messages = pruned
+                        # bible.messages) as the final window. We CANNOT use
+                        # _canon_win here because it is built from the RAW full
+                        # history (un-pruned) and would discard the pruning work.
+                        # The pruned list is self-consistent (whole atomic groups
+                        # removed, no orphans), so it is safe to send to vLLM.
+                        final_messages = cut_result.messages
+                        logger.info(
+                            "[%s] PHASE 1: stage-1 prune only (no middle cut) | msgs=%d -> %d",
+                            session_key, len(messages), len(final_messages),
+                        )
                     else:
-                        # NO-CUT PATH.
+                        # NO-CUT PATH (no pruning, no cut).
                         #
                         # Root-cause fix (20261031_42): prefer the CANONICAL window
                         # (the exact array sent last time + new turns). It is
@@ -6961,6 +7056,11 @@ async def chat_completions(request: Request):
                     # stored in the cut-history tail record below for
                     # verbatim no-cut replay (prefix-cache stays warm).
                     _v2_state_card = ""
+                    # 20261204_22 (Defect B): initialize _last_user up front so the
+                    # failure path (no state card -> _capture_last_user skipped)
+                    # degrades gracefully instead of raising UnboundLocalError at
+                    # the tail-record / _log_protected_prefix references below.
+                    _last_user: str | None = None
                     # P1#2: if THIS cut's store_current_state() failed
                     # (v2_state_store_failed=True), the merged CurrentState was NOT
                     # persisted. _resolve_v2_state_card_state() then replays the
